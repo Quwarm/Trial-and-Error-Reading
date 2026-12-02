@@ -569,6 +569,15 @@
       min-height: 300px;
     }
 
+    #main-container.tabs-collapsed {
+      padding-top: calc(40dvh);
+    }
+
+    #main-container.tabs-collapsed > #tab-navigation,
+    #main-container.tabs-collapsed > #tab-content {
+      display: none;
+    }
+
     /* kbd tags */
 
     kbd {
@@ -956,7 +965,17 @@
       overflow: hidden;
     }
 
+    @media (max-height: 500px) {
+      #main-container.tabs-collapsed {
+        padding-top: calc(20dvh);
+      }
+    }
+
     @media (max-width: 786px) {
+      
+      #main-container.tabs-collapsed {
+        padding-top: calc(10dvh);
+      }
       button {
         width: 100%;
         margin: 10px 0;
@@ -1098,6 +1117,7 @@
       </div>
       <div id="controls-container-footer">
         <button id="loop-toggle" class="gray-button">Loop <kbd>L</kbd></button>
+        <button id="show-toggle-tabs-button" class="gray-button" style="display: none;">Hide tabs</button>
         <div id="progress-display" style="display: none;"></div>
         <div id="color-details" style="display: none;"></div>
       </div>
@@ -2157,6 +2177,10 @@
             <span>Show Text view button</span>
           </label>
           <label>
+            <input type="checkbox" id="show-toggle-tabs-button-toggle">
+            <span>Show button to hide or show tabs</span>
+          </label>
+          <label>
             <input type="checkbox" id="show-answer-box-button-toggle">
             <span>Show Answer box</span>
           </label>
@@ -2689,6 +2713,8 @@
         geminiKey: 'sle_gemini_key',
         geminiQuery: 'sle_gemini_query',
         geminiModel: 'sle_gemini_model',
+        showToggleTabsButtonToggle: 'sle_show_toggle_tabs_button_toggle',
+        showToggleTabsButton: 'sle_show_toggle_tabs_button',
 
         /* text-to-speech */
         voiceButton: 'sle_voice_button',
@@ -3157,6 +3183,8 @@
         this.elements.showSpeakButtonToggle = document.getElementById('show-speak-button-toggle');
         this.elements.showTextViewButtonToggle = document.getElementById('show-text-view-button-toggle');
         this.elements.showAnswerBoxButtonToggle = document.getElementById('show-answer-box-button-toggle');
+        this.elements.showToggleTabsButtonToggle = document.getElementById('show-toggle-tabs-button-toggle');
+        this.elements.showToggleTabsButton = document.getElementById('show-toggle-tabs-button');
         this.elements.shuffleParagraphs = document.getElementById('shuffle-paragraphs');
         this.elements.shuffleSentences = document.getElementById('shuffle-sentences');
         this.elements.skewingDiv = document.getElementById('skewing-div');
@@ -3386,6 +3414,8 @@
         this.elements.showBookmarksButtonToggle.addEventListener('click', () => this.toggleBookmarksButton());
         this.elements.showTextViewButtonToggle.addEventListener('click', () => this.toggleTextViewButton());
         this.elements.showAnswerBoxButtonToggle.addEventListener('click', () => this.toggleAnswerBoxButton());
+        this.elements.showToggleTabsButtonToggle.addEventListener('click', () => this.toggleShowToggleTabsButtonToggle());
+        this.elements.showToggleTabsButton.addEventListener('click', () => this.toggleShowToggleTabsButton(true));
         this.elements.historyEnableToggle.addEventListener('click', () => this.toggleHistoryEnable());
         this.elements.showSearchButtonToggle.addEventListener('click', () => this.toggleSearchButton());
         this.elements.speakButton.addEventListener('click', () => this.toggleSpeech());
@@ -3531,7 +3561,7 @@
               }
             }
             else {
-              alert(`Press Play`);
+              alert('Press Play');
             }
           }
         });
@@ -3660,6 +3690,12 @@
         this.toggleSearchButton();
         this.elements.showHideTextToggle.checked = localStorage.getItem(this.settingsNames.showHideTextToggle) !== 'false';
         this.toggleShowHideText();
+        this.elements.showToggleTabsButtonToggle.checked = localStorage.getItem(this.settingsNames.showToggleTabsButtonToggle) === 'true';
+        this.toggleShowToggleTabsButtonToggle();
+        if (localStorage.getItem(this.settingsNames.showToggleTabsButton) === 'true') {
+            this.elements.showToggleTabsButton.classList.add('active');
+        }
+        this.toggleShowToggleTabsButton();
         this.elements.geminiKeyInput.value = localStorage.getItem(this.settingsNames.geminiKey) || 'AQ.Ab8RN6LoxTBy40Nck13DHnBWbMKm640kyCzAVwjOEz2Y4CGvBg';
         this.elements.geminiQueryInput.value = localStorage.getItem(this.settingsNames.geminiQuery) || '';
         this.elements.geminiModelSelect.value = localStorage.getItem(this.settingsNames.geminiModel) || 'gemini-flash-latest';
@@ -5515,6 +5551,38 @@
           this.elements.textInput.style.display = 'none';
         }
         localStorage.setItem(this.settingsNames.showHideTextToggle, visible);
+      },
+      
+      toggleShowToggleTabsButtonToggle() {
+        const visible = this.elements.showToggleTabsButtonToggle.checked;
+        if (visible) {
+          this.elements.showToggleTabsButton.style.display = '';
+        }
+        else {
+          this.elements.showToggleTabsButton.style.display = 'none';
+        }
+        localStorage.setItem(this.settingsNames.showToggleTabsButtonToggle, visible);
+      },
+
+      toggleShowToggleTabsButton(change = false) {
+        if (change) {
+          if (this.elements.showToggleTabsButton.classList.contains('active')) {
+            this.elements.showToggleTabsButton.classList.remove('active');
+          }
+          else {
+            this.elements.showToggleTabsButton.classList.add('active');
+          }
+        }
+        const visible = this.elements.showToggleTabsButton.classList.contains('active');
+        if (visible) {
+          this.elements.showToggleTabsButton.innerHTML = 'Show tabs';
+          this.elements.mainContainer.classList.add('tabs-collapsed');
+        }
+        else {
+          this.elements.showToggleTabsButton.innerHTML = 'Hide tabs';
+          this.elements.mainContainer.classList.remove('tabs-collapsed');
+        }
+        localStorage.setItem(this.settingsNames.showToggleTabsButton, visible);
       },
 
       toggleTextDirection() {
