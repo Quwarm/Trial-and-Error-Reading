@@ -2475,11 +2475,14 @@
       currentPosition: null,
       targetWordIndex: null,
       animationStartTime: null,
+      answerStartTime: null,
+      answerAccountedUntil: null,
       lastUpdateTime: null,
       colorMap: new Map(),
       colorList: [],
       rotNLetterMap: new Map(),
       letterMapItemMaxLength: 0,
+      answerWordCount: 0,
 
       realText: '', /* for comparing */
       realText1List: [], /* for words after 1st manipulations step [sentences & words] */
@@ -2511,8 +2514,6 @@
       newStepSize: null,
       newStepDelay: null,
       newSpeed: null,
-      answerStartedAt: null,
-      answerWordCount: 0,
 
       elements: {},
       controllerForUnload: null,
@@ -3836,7 +3837,8 @@
       },
 
       stopPlayback(fully = false) {
-        this.answerStartedAt = null;
+        const wasPlaying = this.animationTimer != null || this.isSpeaking;
+        this.answerStartTime = null;
         if (this.animationTimer != null) {
           cancelAnimationFrame(this.animationTimer);
           this.animationTimer = null;
@@ -3873,7 +3875,7 @@
           this.savePosition();
           if (this.wasStarted) {
             this.endProgress = this.getProgressByPosition();
-            this.amendHistoryItem();
+            this.amendHistoryItem(wasPlaying ? this.getPlaybackElapsedSeconds() : 0);
             this.wasStarted = false;
             this.loadHistory();
           }
@@ -4493,7 +4495,7 @@
         this.animationStartTime = Date.now(); /* for animation */
         this.lastUpdateTime = this.animationStartTime;
         if (movement) {
-          this.answerStartedAt = null;
+          this.answerStartTime = null;
           this.wasStarted = true;
           this.animationTimer = requestAnimationFrame(this.elements.rsvpToggle.checked ? animateRsvp : animate);
         }
@@ -6797,8 +6799,9 @@
 
         const manual = this.animationTimer == null && !this.isSpeaking;
 
-        if (manual && this.answerStartedAt == null) {
-          this.answerStartedAt = performance.now();
+        if (manual && this.answerStartTime == null) {
+          this.answerStartTime = Date.now();
+          this.answerAccountedUntil = this.answerStartTime;
           this.answerWordCount = 0;
           this.elements.progressDisplay.style.display = '';
         }
@@ -6810,8 +6813,12 @@
           this.answerWordCount += correctAnswer.split(/\s+/u).length;
           this.updateAnswerInfo();
 
+          const elapsedSeconds = Math.max(0, Math.floor((Date.now() - this.answerAccountedUntil) / 1000));
+          this.answerAccountedUntil += elapsedSeconds * 1000;
+          this.amendHistoryItem(elapsedSeconds);
+
           if (this.currentPosition === -this.cachedTextWidth) {
-            this.answerStartedAt = null;
+            this.answerStartTime = null;
           }
         }
 
@@ -6827,16 +6834,15 @@
 
         this.elements.answerInput.value = '';
         this.savePosition();
-        this.amendHistoryItem();
         return true;
       },
 
       updateAnswerInfo() {
-        if (this.answerStartedAt == null || this.animationTimer != null || this.isSpeaking) {
+        if (this.answerStartTime == null || this.animationTimer != null || this.isSpeaking) {
           return;
         }
 
-        const elapsedMs = performance.now() - this.answerStartedAt;
+        const elapsedMs = Date.now() - this.answerStartTime;
 
         this.infoSecondsRemaining = Math.floor(elapsedMs / 1000);
         this.infoWPM = elapsedMs >= 1000
@@ -8234,7 +8240,7 @@
       toggleAnswerBoxButton() {
         this.elements.answerBoxContainer.style.display = this.elements.showAnswerBoxButtonToggle.checked ? '' : 'none';
         localStorage.setItem(this.settingsNames.answerBoxButton, this.elements.showAnswerBoxButtonToggle.checked);
-        if (!this.elements.showAnswerBoxButtonToggle.checked) this.answerStartedAt = null;
+        if (!this.elements.showAnswerBoxButtonToggle.checked) this.answerStartTime = null;
       },
 
       toggleHistoryEnable() {
@@ -8248,7 +8254,7 @@
         const currentReader = this;
 
         const startUpdate = function () {
-          currentReader.answerStartedAt = null;
+          currentReader.answerStartTime = null;
           currentReader.isSpeaking = true;
           currentReader.elements.speakButton.textContent = 'Stop';
           currentReader.elements.playPauseButton.disabled = true;
@@ -9134,7 +9140,11 @@
         });
       },
 
-      amendHistoryItemAux() {
+      getPlaybackElapsedSeconds() {
+        return this.animationStartTime == null ? 0 : Math.max(0, Math.floor((Date.now() - this.animationStartTime) / 1000));
+      },
+
+      amendHistoryItemAux(elapsedSeconds) {
         if (!this.historyStatus) {
           this.saveHistory(() => {
             this.updateReport();
@@ -9158,7 +9168,7 @@
         if (this.isSpeaking && lastItem.type !== this.historyTypes.speak || !this.isSpeaking && lastItem.type === this.historyTypes.speak) {
           return false;
         }
-        const timeSpent = lastItem.timeSpent + (this.animationStartTime ? Math.floor((Date.now() - this.animationStartTime) / 1000) : 0);
+        const timeSpent = lastItem.timeSpent + elapsedSeconds;
         const newMaxProgress = Math.max(0, Math.min(100, lastItem.maxProgress + Math.max(0, this.endProgress - this.startProgress)));
         const item = {
           timestamp: lastItem.timestamp,
@@ -9178,15 +9188,15 @@
         return true;
       },
 
-      amendHistoryItem() {
-        const r = this.amendHistoryItemAux();
+      amendHistoryItem(elapsedSeconds = this.getPlaybackElapsedSeconds()) {
+        const r = this.amendHistoryItemAux(elapsedSeconds);
         if (r === false) {
           this.forceNewHistoryItem = false;
-          return this.addHistoryItem(this.isSpeaking ? this.historyTypes.speak : this.historyTypes.play);
+          return this.addHistoryItem(this.isSpeaking ? this.historyTypes.speak : this.historyTypes.play, elapsedSeconds);
         }
       },
 
-      addHistoryItemAux(type) {
+      addHistoryItemAux(type, elapsedSeconds) {
         if (!this.historyStatus) {
           return this.saveHistory(() => {
             this.updateReport();
@@ -9199,7 +9209,7 @@
         const item = {
           timestamp: Date.now(),
           type: type,
-          timeSpent: this.animationStartTime ? Math.floor((Date.now() - this.animationStartTime) / 1000) : 0,
+          timeSpent: elapsedSeconds,
           maxProgress: 0,
           settingsProfileName: this.currentSettingsProfileName,
           textName: this.currentTextName,
@@ -9212,8 +9222,8 @@
         });
       },
 
-      addHistoryItem(type) {
-        this.addHistoryItemAux(type || (this.isSpeaking ? this.historyTypes.speak : this.historyTypes.play));
+      addHistoryItem(type, elapsedSeconds = this.getPlaybackElapsedSeconds()) {
+        this.addHistoryItemAux(type || (this.isSpeaking ? this.historyTypes.speak : this.historyTypes.play), elapsedSeconds);
       },
 
       deleteHistoryItem(index) {
