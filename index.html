@@ -1701,6 +1701,7 @@
           <label>
             <h3>Text</h3>
             <textarea id="text-input" placeholder="Enter text here"></textarea>
+            <div id="word-novelty-result" hidden></div>
           </label>
         </div>
         <div>
@@ -2171,6 +2172,10 @@
               <input type="checkbox" id="history-enable-toggle">
               <span>Enable history</span>
             </label>
+            <label>
+              <input type="checkbox" id="word-novelty-toggle">
+              <span>Track completed words for 7 days</span>
+            </label>
           </div>
           <div>
             <label>
@@ -2482,6 +2487,8 @@
       newStepSize: null,
       newStepDelay: null,
       newSpeed: null,
+      answerStartedAt: null,
+      answerWordCount: 0,
 
       elements: {},
       controllerForUnload: null,
@@ -2597,6 +2604,8 @@
         '\u00FD': 'y',
       },
 
+      wordNoveltyTimer: null,
+
       settingsNames: {
         version: 'sle_version',
 
@@ -2703,6 +2712,8 @@
         /* history */
         historyStatus: 'sle_history_status',
         exportHistoryToggle: 'sle_export_history_toggle',
+        wordNoveltyEnabled: 'sle_word_novelty_enabled',
+        wordNoveltyDays: 'sle_word_novelty_days',
       },
 
       getDefaultSettingsProfile() {
@@ -3201,6 +3212,8 @@
         this.elements.answerBoxContainer = document.getElementById('answer-container');
         this.elements.answerButton = document.getElementById('answer-button');
         this.elements.answerInput = document.getElementById('answer-input');
+        this.elements.wordNoveltyToggle = document.getElementById('word-novelty-toggle');
+        this.elements.wordNoveltyResult = document.getElementById('word-novelty-result');
 
         this.cachedContainerWidth = null;
         this.cachedTextWidth = null;
@@ -3456,6 +3469,7 @@
           currentReader.textIsModified = true;
         };
         this.elements.textInput.addEventListener('input', textModified);
+        this.elements.textInput.addEventListener('input', () => this.scheduleWordNovelty());
 
         const settingsProfileModified = function () {
           currentReader.settingsProfileIsModified = true;
@@ -3508,11 +3522,28 @@
         this.elements.answerInput.addEventListener('keydown', (event) => {
           if (event.key === 'Enter') {
             event.preventDefault();
-            this.checkAnswer();
+            const obj = this.checkAnswer();
+            if (Array.isArray(obj)) {
+              const enteredAnswer = obj[0];
+              const correctAnswer = obj[1];
+              if (enteredAnswer !== correctAnswer) {
+                alert(`Expected: ${correctAnswer}\nActual: ${enteredAnswer}`);
+              }
+            }
+            else {
+              alert(`Press Play`);
+            }
           }
         });
         this.elements.answerButton.addEventListener('click', () => this.checkAnswer());
-
+        this.elements.wordNoveltyToggle.addEventListener('change', () => {
+          localStorage.setItem(
+            this.settingsNames.wordNoveltyEnabled,
+            this.elements.wordNoveltyToggle.checked
+          );
+          this.scheduleWordNovelty();
+        });
+                
         document.addEventListener('keydown', e => this.handleKeyPress(e));
         window.addEventListener('resize', () => {
           if (currentReader.currentPosition !== null) {
@@ -3669,6 +3700,22 @@
           this.adjustSpeechPitch(voiceSpeechPitch);
         }
 
+
+        this.elements.wordNoveltyToggle.checked = localStorage.getItem(this.settingsNames.wordNoveltyEnabled) === 'true';
+
+        const refreshNoveltyDay = () => {
+          if (this.elements.wordNoveltyToggle.checked) {
+            this.scheduleWordNovelty();
+          } else {
+            try { this.recentWordDays(); }
+            catch (err) { console.warn('Word novelty:', err); }
+          }
+          const midnight = new Date();
+          midnight.setHours(24, 0, 0, 0);
+          setTimeout(refreshNoveltyDay, Math.max(1, midnight.getTime() - Date.now()));
+        };
+        refreshNoveltyDay();
+
         this.textsLastPositions = JSON.parse(localStorage.getItem(this.settingsNames.textsLastPositions) || '{}');
         this.textsProfilesSeedsForText = JSON.parse(localStorage.getItem(this.settingsNames.textsProfilesSeedsForText) || '{}');
 
@@ -3753,6 +3800,7 @@
       },
 
       stopPlayback(fully = false) {
+        this.answerStartedAt = null;
         if (this.animationTimer != null) {
           cancelAnimationFrame(this.animationTimer);
           this.animationTimer = null;
@@ -4409,6 +4457,7 @@
         this.animationStartTime = Date.now(); /* for animation */
         this.lastUpdateTime = this.animationStartTime;
         if (movement) {
+          this.answerStartedAt = null;
           this.wasStarted = true;
           this.animationTimer = requestAnimationFrame(this.elements.rsvpToggle.checked ? animateRsvp : animate);
         }
@@ -6150,7 +6199,7 @@
       },
 
       clearInput() {
-        this.elements.textInput.value = '';
+        this.editorText = '';
         this.textIsModified = true;
       },
 
@@ -6165,7 +6214,7 @@
             const sentence = next.value;
             if (sentence) {
               const text = this.removeMarksIfNeeded(/[.!?]$/.test(sentence) ? sentence : `${sentence}.`);
-              this.elements.textInput.value = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              this.editorText = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               this.textIsModified = true;
             }
           }
@@ -6183,7 +6232,7 @@
             const sentence = next.value;
             if (sentence) {
               const text = this.removeMarksIfNeeded(/[.!?]$/.test(sentence) ? sentence : `${sentence}.`);
-              this.elements.textInput.value = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              this.editorText = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               this.textIsModified = true;
             }
           }
@@ -6201,7 +6250,7 @@
             const sentence = next.value;
             if (sentence) {
               const text = this.removeMarksIfNeeded(/[.!?]$/.test(sentence) ? sentence : `${sentence}.`);
-              this.elements.textInput.value = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              this.editorText = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               this.textIsModified = true;
             }
           }
@@ -6219,7 +6268,7 @@
             const sentence = next.value;
             if (sentence) {
               const text = this.removeMarksIfNeeded(/[.!?]$/.test(sentence) ? sentence : `${sentence}.`);
-              this.elements.textInput.value = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              this.editorText = this.elements.appendTextToggle.checked ? `${this.elements.textInput.value}${this.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               this.textIsModified = true;
             }
           }
@@ -6242,7 +6291,7 @@
           .then(response => response.json())
           .then(data => {
             const text = this.removeMarksIfNeeded(data.extract.trim());
-            currentReader.elements.textInput.value = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+            currentReader.editorText = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
             currentReader.textIsModified = true;
             if (currentHash === currentReader.sentenceHash && currentReader.sentenceCounter > 0) {
               currentReader.sentenceCounter = Math.max(0, currentReader.sentenceCounter - 1);
@@ -6271,7 +6320,7 @@
           .then(data => {
             for (const sentence of data) {
               const text = this.removeMarksIfNeeded(sentence['content'].trim());
-              currentReader.elements.textInput.value = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              currentReader.editorText = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               currentReader.textIsModified = true;
             }
             if (currentHash === currentReader.sentenceHash && currentReader.sentenceCounter > 0) {
@@ -6299,7 +6348,7 @@
           .then(response => response.text())
           .then(data => {
             const text = this.removeMarksIfNeeded(data.trim());
-            currentReader.elements.textInput.value = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+            currentReader.editorText = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
             currentReader.textIsModified = true;
             if (currentHash === currentReader.sentenceHash && currentReader.sentenceCounter > 0) {
               currentReader.sentenceCounter = Math.max(0, currentReader.sentenceCounter - 1);
@@ -6325,7 +6374,7 @@
             const reader = new FileReader();
             reader.onload = event => {
               const text = this.removeMarksIfNeeded(event.target.result.trim());
-              currentReader.elements.textInput.value = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
+              currentReader.editorText = currentReader.elements.appendTextToggle.checked ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` : text;
               currentReader.textIsModified = true;
             };
             reader.readAsText(file);
@@ -6379,7 +6428,7 @@
             const text = currentReader.removeMarksIfNeeded(
               data.candidates[0].content.parts.map(t => t.text).join('\n').trim()
             );
-            currentReader.elements.textInput.value = currentReader.elements.appendTextToggle.checked 
+            currentReader.editorText = currentReader.elements.appendTextToggle.checked 
               ? `${currentReader.elements.textInput.value}${currentReader.elements.textInput.value ? '\n\n' : ''}${text}` 
               : text;
             currentReader.textIsModified = true;
@@ -6395,7 +6444,7 @@
         const text = this.elements.textInput.value;
         const paragraphs = text.split('\n').filter(p => p.trim());
         currentReader.shuffleArray(paragraphs);
-        this.elements.textInput.value = paragraphs.join('\n\n');
+        this.editorText = paragraphs.join('\n\n');
         this.textIsModified = true;
       },
 
@@ -6443,7 +6492,7 @@
           currentReader.shuffleArray(sentences);
           return sentences.join(' ');
         });
-        this.elements.textInput.value = processedParagraphs.join('\n\n');
+        this.editorText = processedParagraphs.join('\n\n');
         this.textIsModified = true;
       },
 
@@ -6451,7 +6500,7 @@
         const currentReader = this;
         const text = this.elements.textInput.value;
         const sentences = this.splitIntoSentences(text);
-        this.elements.textInput.value = sentences.join('\n\n');
+        this.editorText = sentences.join('\n\n');
         this.textIsModified = true;
       },
 
@@ -6509,6 +6558,78 @@
         const startPos = containerWidth;
         const endPos = -textWidth;
         return Math.max(endPos, Math.min(startPos, positionPercent * (endPos - startPos) / 100 + startPos));
+      },
+
+      noveltyWords(text) {
+        return text.normalize('NFC').toLowerCase().replace(/[‘’]/gu, "'").match(/\p{L}[\p{L}\p{M}]*(?:['\p{Pd}]\p{L}[\p{L}\p{M}]*)*/gu) || [];
+      },
+
+      recentWordDays(completed = '') {
+        const key = this.settingsNames.wordNoveltyDays;
+        const days = JSON.parse(localStorage.getItem(key) || '{}');
+        const now = new Date();
+        const dateKey = offset => {
+          const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+          return [
+            d.getFullYear(),
+            String(d.getMonth() + 1).padStart(2, '0'),
+            String(d.getDate()).padStart(2, '0')
+          ].join('-');
+        };
+
+        const today = dateKey(0);
+        const oldest = dateKey(-6);
+        let changed = false;
+
+        for (const day of Object.keys(days)) {
+          if (day < oldest || day > today || !Array.isArray(days[day])) {
+            delete days[day];
+            changed = true;
+          }
+        }
+
+        if (completed) {
+          const words = new Set(days[today] || []);
+          const previousSize = words.size;
+          for (const word of this.noveltyWords(completed)) words.add(word);
+
+          if (words.size !== previousSize) {
+            days[today] = [...words];
+            changed = true;
+          }
+        }
+
+        if (changed) localStorage.setItem(key, JSON.stringify(days));
+        return days;
+      },
+
+      scheduleWordNovelty() {
+        clearTimeout(this.wordNoveltyTimer);
+        const result = this.elements.wordNoveltyResult;
+        result.hidden = !this.elements.wordNoveltyToggle.checked;
+        if (result.hidden) return;
+
+        this.wordNoveltyTimer = setTimeout(() => {
+          try {
+            const days = this.recentWordDays();
+            const known = new Set(Object.values(days).flat());
+            const words = new Set(this.noveltyWords(this.elements.textInput.value));
+            let fresh = 0;
+            for (const word of words) {
+              if (!known.has(word)) fresh++;
+            }
+            const percent = words.size ? (100 * fresh / words.size).toFixed(1) : '0';
+            result.textContent = `New unique words: ${fresh} / ${words.size} (${percent}%)`;
+          } catch (err) {
+            console.warn('Word novelty:', err);
+            result.textContent = 'Word history is unavailable.';
+          }
+        }, 500);
+      },
+
+      set editorText(value) {
+        this.elements.textInput.value = value;
+        this.scheduleWordNovelty();
       },
 
       normalizeAnswer(value) {
@@ -6596,26 +6717,64 @@
       },
 
       checkAnswer() {
-        const currentReader = this;
-        const wordIndex = this.getCenteredAnswerWordIndex() || 0;
+        const wordIndex = this.getCenteredAnswerWordIndex();
+        if (wordIndex == null) return false;
+
         const wordElement = this.getWordItemByWordIndex(wordIndex);
-        console.log(`${wordIndex} ${wordElement}`);
-        if (wordIndex == null || !wordElement) {
-          alert('Restart: stop & play');
-          return false;
-        }
+        if (!wordElement) return false;
 
         const enteredAnswer = this.normalizeAnswer(this.elements.answerInput.value);
         const correctAnswer = this.normalizeAnswer(wordElement.dataset.answer);
-        if (!enteredAnswer || enteredAnswer !== correctAnswer) return false;
+        if (!enteredAnswer || !correctAnswer) return false;
 
-        if (this.goToNextAnswerWord(wordIndex)) {
-          this.elements.answerInput.value = '';
-          this.savePosition();
-          this.amendHistoryItem();
-          return true;
+        const manual = this.animationTimer == null && !this.isSpeaking;
+
+        if (manual && this.answerStartedAt == null) {
+          this.answerStartedAt = performance.now();
+          this.answerWordCount = 0;
+          this.elements.progressDisplay.style.display = '';
         }
-        return false;
+
+        if (enteredAnswer !== correctAnswer) return [enteredAnswer, correctAnswer];
+        if (!this.goToNextAnswerWord(wordIndex)) return false;
+
+        if (manual) {
+          this.answerWordCount += correctAnswer.split(/\s+/u).length;
+          this.updateAnswerInfo();
+
+          if (this.currentPosition === -this.cachedTextWidth) {
+            this.answerStartedAt = null;
+          }
+        }
+
+        if (this.elements.wordNoveltyToggle.checked) {
+          try {
+            this.recentWordDays(wordElement.dataset.answer);
+            this.scheduleWordNovelty();
+          } catch (err) {
+            console.warn('Could not save completed word:', err);
+            this.elements.wordNoveltyResult.textContent = 'Could not save word history.';
+          }
+        }
+
+        this.elements.answerInput.value = '';
+        this.savePosition();
+        this.amendHistoryItem();
+        return true;
+      },
+
+      updateAnswerInfo() {
+        if (this.answerStartedAt == null || this.animationTimer != null || this.isSpeaking) {
+          return;
+        }
+
+        const elapsedMs = performance.now() - this.answerStartedAt;
+
+        this.infoSecondsRemaining = Math.floor(elapsedMs / 1000);
+        this.infoWPM = elapsedMs >= 1000
+          ? Math.round(this.answerWordCount * 60000 / elapsedMs)
+          : '-';
+        this.infoProgress = this.getProgressByPosition();
       },
 
       getFirstVisibleWordIndex() {
@@ -6758,13 +6917,14 @@
       },
 
       updateAnimationInfoCycle() {
+        this.updateAnswerInfo();
         this.updateProgressBar();
         const s = this.formatTime(this.infoSecondsRemaining).concat(`<br>WPM: ${this.infoWPM}`).concat(this.infoProgress ? `<br>Progress: ${(0.0 + this.infoProgress).toFixed(1)}%` : '');
         if (s !== this.elements.progressDisplay.innerHTML) {
           this.elements.progressDisplay.innerHTML = s;
         }
         if (this.database && this.currentTextName === this.defaultTextName && this.elements.textInput.value.length > this.defaultTextUpperLimit) {
-          this.elements.textInput.value = this.elements.textInput.value.slice(0, this.defaultTextUpperLimit);
+          this.editorText = this.elements.textInput.value.slice(0, this.defaultTextUpperLimit);
           setTimeout(() => alert(`The Default text cannot contain more than ${this.defaultTextUpperLimit} characters (and is originally intended for fallback in case the database is unavailable). Create a new text for a larger available size.`));
         }
         setTimeout(() => this.updateAnimationInfoCycle(), this.animationInfoUpdateDelay);
@@ -6944,7 +7104,7 @@
         const selectedTextName = currentReader.elements.textSelect.value;
         if (selectedTextName === currentReader.defaultTextName) {
           currentReader.currentTextBookmarks = JSON.parse(localStorage.getItem(currentReader.settingsNames.textBookmarks) || '[]');
-          currentReader.elements.textInput.value = localStorage.getItem(currentReader.settingsNames.text) || '';
+          currentReader.editorText = localStorage.getItem(currentReader.settingsNames.text) || '';
           currentReader.currentTextName = selectedTextName;
           localStorage.setItem(currentReader.settingsNames.currentTextName, currentReader.currentTextName);
           currentReader.textIsModified = false;
@@ -6960,7 +7120,7 @@
           request.onsuccess = () => {
             const data = request.result;
             currentReader.currentTextBookmarks = data && data.bookmarks ? JSON.parse(data.bookmarks) : [];
-            currentReader.elements.textInput.value = data && data.content ? data.content : '';
+            currentReader.editorText = data && data.content ? data.content : '';
             currentReader.currentTextName = selectedTextName;
             localStorage.setItem(currentReader.settingsNames.currentTextName, currentReader.currentTextName);
             currentReader.textIsModified = false;
@@ -7099,7 +7259,7 @@
         const currentReader = this;
         try {
           if (currentReader.currentTextName === currentReader.defaultTextName) {
-            currentReader.elements.textInput.value = currentReader.elements.textInput.value.slice(0, currentReader.defaultTextUpperLimit);
+            currentReader.editorText = currentReader.elements.textInput.value.slice(0, currentReader.defaultTextUpperLimit);
             localStorage.setItem(currentReader.settingsNames.text, currentReader.elements.textInput.value);
             localStorage.setItem(currentReader.settingsNames.textBookmarks, JSON.stringify(currentReader.currentTextBookmarks));
             currentReader.textIsModified = false;
@@ -7276,6 +7436,7 @@
         const currentReader = this;
         if (currentReader.database && confirm('Are you sure you want to delete the history?')) {
           this.history = [];
+          localStorage.setItem(this.settingsNames.wordNoveltyDays, JSON.stringify({}));
           this.saveHistory(() => {
             if (callback) {
               return callback();
@@ -7316,6 +7477,7 @@
           }
           else {
             currentReader.currentPosition = null;
+            localStorage.setItem(this.settingsNames.wordNoveltyDays, JSON.stringify({}));
             localStorage.removeItem(currentReader.settingsNames.lastPosition);
             currentReader.textsLastPositions = {};
             currentReader.textsProfilesSeedsForText = {};
@@ -8004,6 +8166,7 @@
       toggleAnswerBoxButton() {
         this.elements.answerBoxContainer.style.display = this.elements.showAnswerBoxButtonToggle.checked ? '' : 'none';
         localStorage.setItem(this.settingsNames.answerBoxButton, this.elements.showAnswerBoxButtonToggle.checked);
+        if (!this.elements.showAnswerBoxButtonToggle.checked) this.answerStartedAt = null;
       },
 
       toggleHistoryEnable() {
@@ -8017,6 +8180,7 @@
         const currentReader = this;
 
         const startUpdate = function () {
+          currentReader.answerStartedAt = null;
           currentReader.isSpeaking = true;
           currentReader.elements.speakButton.textContent = 'Stop';
           currentReader.elements.playPauseButton.disabled = true;
