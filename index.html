@@ -666,10 +666,12 @@
 
     #marquee-display {
       position: absolute;
+      left: 0;
       white-space: nowrap;
       line-height: 60px;
       text-align: right;
       overflow: hidden;
+      will-change: transform;
     }
 
     #answer-container {
@@ -1203,7 +1205,7 @@
             <label for="speed-number"><span>Speed <kbd>+</kbd><kbd>-</kbd></span></label>
             <input type="range" id="speed-slider" min="1" max="1000" value="500">
             <input type="number" id="speed-number" min="1" max="1000" value="500">
-            <label><input type="checkbox" id="speed-smooth-toggle"> Smooth (platform-dependent)</label>
+            <label><input type="checkbox" id="speed-smooth-toggle"> Smooth (frame-rate independent)</label>
             <label><input type="checkbox" id="rsvp-toggle"> Rapid Serial Visual Presentation (RSVP)</label>
             <div>
               <label for="rsvp-punctuation-delay-number"><span>RSVP Punctuation delay (%)</span></label>
@@ -2514,6 +2516,7 @@
       newStepSize: null,
       newStepDelay: null,
       newSpeed: null,
+      smoothModeFrameMs: 1000 / 60,
 
       elements: {},
       controllerForUnload: null,
@@ -2562,6 +2565,22 @@
 
       cachedContainerWidth: null,
       cachedTextWidth: null,
+
+      /* Virtualized marquee (visibility window): only words near the viewport stay in the DOM.
+         All word spans are kept in memory (wordSpanElems) and re-attached/slided as the text moves. */
+      wordSpanElems: [],
+      wordLefts: null,            /* border-box left of every word span in the full flow (offsetLeft) */
+      wordWidths: null,           /* border-box width of every word span (offsetWidth) */
+      wordMarginLeft: 0,          /* uniform word span margin-left (theme based) */
+      wordMarginRight: 0,         /* uniform word span margin-right (theme based) */
+      spanRealIndexes: null,      /* real word index per span (-1 for hidden wmrk spans) */
+      realSpanIndexes: null,      /* span index per real word */
+      realPrefixes: null,         /* real word count before each span index (size total + 1) */
+      realWordCount: 0,
+      wordWindowStart: 0,         /* first span index currently attached to #marquee-display */
+      wordWindowEnd: 0,           /* last span index currently attached + 1 */
+      wordLayoutStale: true,      /* layout cache needs re-measuring */
+      wordMeasuredTextWidth: 0,   /* full text width measured on the full DOM */
 
       isSpeaking: false,
       speechSynthesis: null,
@@ -3305,8 +3324,236 @@
       },
 
       updateCachedSizes() {
+        this.ensureWordLayout();
         this.cachedContainerWidth = Math.ceil(this.elements.marqueeContainer.getBoundingClientRect().width);
-        this.cachedTextWidth = Math.ceil(this.elements.marqueeDisplay.getBoundingClientRect().width);
+        this.cachedTextWidth = this.wordSpanElems.length
+          ? this.wordMeasuredTextWidth
+          : Math.ceil(this.elements.marqueeDisplay.getBoundingClientRect().width);
+      },
+
+      invalidateWordLayout() {
+        this.wordLayoutStale = true;
+      },
+
+      /* True when the marquee DOM currently renders the loaded text rather than a leftover
+         of a previously selected text (after switchText() before the next Play). Used to
+         guard word re-anchoring: measuring offsets from a stale DOM of another text would
+         corrupt the restored position. */
+      hasCurrentTextDom() {
+        return this.realText !== '' && this.realText2List.length > 0 && this.wordSpanElems.length === this.realText2List.length;
+      },
+
+      ensureWordLayout() {
+        if (this.wordLayoutStale || (!this.wordSpanElems.length && this.elements.marqueeDisplay.querySelector('.marquee-word-span'))) {
+          this.measureWordLayouts();
+        }
+      },
+
+      /* Re-attach every cached word span (needed before full-DOM scans/rebuilds and in text view) */
+      restoreFullMarqueeDom() {
+        const display = this.elements.marqueeDisplay;
+        const elems = this.wordSpanElems;
+        const total = elems.length;
+        if (!total) {
+          return;
+        }
+        /* Skip when the DOM was rebuilt with fresh elements (the caller re-caches them) */
+        const windowSize = this.wordWindowEnd - this.wordWindowStart;
+        const holdsWindow = display.childElementCount === windowSize
+          && (windowSize === 0 || display.contains(elems[this.wordWindowStart]));
+        if (!holdsWindow) {
+          return;
+        }
+        if (this.wordWindowStart === 0 && this.wordWindowEnd === total) {
+          return;
+        }
+        const fragment = document.createDocumentFragment();
+        for (let k = 0; k < total; k++) {
+          if (k > 0) {
+            fragment.appendChild(document.createTextNode(' '));
+          }
+          fragment.appendChild(elems[k]);
+        }
+        display.textContent = '';
+        display.appendChild(fragment);
+        this.wordWindowStart = 0;
+        this.wordWindowEnd = total;
+      },
+
+      /* Measure every word span on the full flow, cache the layout, then prune the DOM to the visible window */
+      measureWordLayouts() {
+        const display = this.elements.marqueeDisplay;
+        if (this.isTextViewActive) {
+          /* Text view shows the whole text; word metrics do not change there, keep the marquee-mode cache */
+          this.restoreFullMarqueeDom();
+          this.wordLayoutStale = false;
+          return;
+        }
+        this.restoreFullMarqueeDom();
+        const elems = Array.from(display.querySelectorAll('.marquee-word-span'));
+        const total = elems.length;
+        this.wordSpanElems = elems;
+        const lefts = new Float64Array(total);
+        const widths = new Float64Array(total);
+        for (let k = 0; k < total; k++) {
+          lefts[k] = elems[k].offsetLeft;
+          widths[k] = elems[k].offsetWidth;
+        }
+        this.wordLefts = lefts;
+        this.wordWidths = widths;
+        if (total) {
+          const wordStyle = getComputedStyle(elems[0]);
+          this.wordMarginLeft = parseFloat(wordStyle.marginLeft) || 0;
+          this.wordMarginRight = parseFloat(wordStyle.marginRight) || 0;
+        } else {
+          this.wordMarginLeft = 0;
+          this.wordMarginRight = 0;
+        }
+        const spanReal = new Int32Array(total);
+        const realList = [];
+        for (let k = 0; k < total; k++) {
+          if (elems[k].classList.contains(this.newWordMark)) {
+            spanReal[k] = -1;
+          } else {
+            spanReal[k] = realList.length;
+            realList.push(k);
+          }
+        }
+        this.spanRealIndexes = spanReal;
+        this.realSpanIndexes = Int32Array.from(realList);
+        const prefixes = new Int32Array(total + 1);
+        for (let k = 0; k < total; k++) {
+          prefixes[k + 1] = prefixes[k] + (spanReal[k] >= 0 ? 1 : 0);
+        }
+        this.realPrefixes = prefixes;
+        this.realWordCount = realList.length;
+        this.cachedContainerWidth = Math.ceil(this.elements.marqueeContainer.getBoundingClientRect().width);
+        this.wordMeasuredTextWidth = Math.ceil(display.getBoundingClientRect().width);
+        this.cachedTextWidth = this.wordMeasuredTextWidth;
+        this.wordLayoutStale = false;
+        this.wordWindowStart = 0;
+        this.wordWindowEnd = total;
+        this.syncMarqueeWindow(this.currentPosition);
+      },
+
+      /* Keep only the words near the viewport attached to #marquee-display */
+      syncMarqueeWindow(positionOverride) {
+        if (this.isTextViewActive) {
+          return;
+        }
+        const total = this.wordSpanElems.length;
+        if (!total || !this.wordLefts) {
+          this.wordWindowStart = 0;
+          this.wordWindowEnd = 0;
+          return;
+        }
+        let position = positionOverride != null ? positionOverride : this.currentPosition;
+        if (position == null) {
+          position = 0;
+        }
+        /* reloadPosition() nulls the cached width until the next startAnimation; measure
+           live so the window always covers the full viewport (e.g. rewind right after a
+           text switch with a restored position). */
+        let containerWidth = this.cachedContainerWidth != null && this.cachedContainerWidth > 0
+          ? this.cachedContainerWidth
+          : Math.ceil(this.elements.marqueeContainer.getBoundingClientRect().width);
+        if (containerWidth > 0 && containerWidth !== this.cachedContainerWidth) {
+          this.cachedContainerWidth = containerWidth;
+        }
+        const textWidth = this.cachedTextWidth != null ? this.cachedTextWidth : 0;
+        const margin = containerWidth + Math.max(200, containerWidth * 0.5);
+        const isRtl = this.elements.textDirectionSelect.value === 'rtl';
+        /* Visible full-flow text range for the current position:
+           ltr: words at [-position, containerWidth - position];
+           rtl: the double mirror (display + container scale(-1,1)) maps word k to
+           containerWidth - position - textWidth + lefts[k], so words at
+           [position + textWidth - containerWidth, position + textWidth] are visible. */
+        const rangeLeft = isRtl ? position + textWidth - containerWidth - margin : -position - margin;
+        const rangeRight = isRtl ? position + textWidth + margin : containerWidth - position + margin;
+        const lefts = this.wordLefts;
+        const widths = this.wordWidths;
+        let start;
+        let end;
+        if (!isRtl) {
+          /* word edges ascend with the word index */
+          let lo = 0;
+          let hi = total;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (lefts[mid] + widths[mid] < rangeLeft) lo = mid + 1; else hi = mid;
+          }
+          start = lo;
+          lo = start;
+          hi = total;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (lefts[mid] <= rangeRight) lo = mid + 1; else hi = mid;
+          }
+          end = lo;
+        } else {
+          /* word edges descend with the word index */
+          let lo = 0;
+          let hi = total;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (lefts[mid] >= rangeRight) lo = mid + 1; else hi = mid;
+          }
+          start = lo;
+          lo = 0;
+          hi = total;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (lefts[mid] + widths[mid] > rangeLeft) lo = mid + 1; else hi = mid;
+          }
+          end = lo;
+        }
+        start = Math.max(0, Math.min(total, start));
+        end = Math.max(start, Math.min(total, end));
+        if (start === this.wordWindowStart && end === this.wordWindowEnd) {
+          return;
+        }
+        const display = this.elements.marqueeDisplay;
+        const fragment = document.createDocumentFragment();
+        for (let k = start; k < end; k++) {
+          if (k > start) {
+            fragment.appendChild(document.createTextNode(' '));
+          }
+          fragment.appendChild(this.wordSpanElems[k]);
+        }
+        display.textContent = '';
+        display.appendChild(fragment);
+        this.wordWindowStart = start;
+        this.wordWindowEnd = end;
+      },
+
+      setMarqueeDisplayPosition(position) {
+        const isRtl = this.elements.textDirectionSelect.value === 'rtl';
+        this.ensureWordLayout();
+        this.syncMarqueeWindow(position);
+        let windowOffset = 0;
+        if (!this.isTextViewActive && this.wordWindowEnd > this.wordWindowStart && this.wordLefts) {
+          /* The display box only holds the window words, so shift it so they land at their
+             full-flow coordinates.
+             ltr: display box (no own mirror) left edge must sit at the first window word's
+             margin-box left edge:        offset = lefts[start] - marginLeft;
+             rtl: display has scale(-1,1) and the container mirrors too, the double mirror
+             maps full-flow x to containerWidth - position - textWidth + x, so the display
+             box right edge must sit at textWidth minus the first window word's margin-box
+             right edge (the rightmost point of the window in rtl flow):
+                                          offset = textWidth - (lefts[start] + widths[start] + marginRight). */
+          windowOffset = isRtl
+            ? this.cachedTextWidth - (this.wordLefts[this.wordWindowStart] + this.wordWidths[this.wordWindowStart] + this.wordMarginRight)
+            : this.wordLefts[this.wordWindowStart] - this.wordMarginLeft;
+        }
+        this.elements.marqueeDisplay.style.transform = `translateX(${position + windowOffset}px)`.concat(isRtl ? ' scale(-1, 1)' : '');
+      },
+
+      getWordWidthByIndex(targetWordIndex) {
+        this.ensureWordLayout();
+        if (targetWordIndex == null || !this.realSpanIndexes || targetWordIndex >= this.realSpanIndexes.length || !this.wordWidths) {
+          return 0;
+        }
+        return this.wordWidths[this.realSpanIndexes[targetWordIndex]];
       },
 
       setupPatterns() {
@@ -3579,6 +3826,7 @@
         window.addEventListener('resize', () => {
           if (currentReader.currentPosition !== null) {
             currentReader.updateCachedSizes();
+            currentReader.syncMarqueeWindow();
             currentReader.updateProgressBar();
           }
         });
@@ -3844,8 +4092,13 @@
           this.animationTimer = null;
         }
         this.fromContinue = false;
-        this.currentPosition = this.cachedContainerWidth;
-        this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+        /* Reset the view to the start position only when a text is actually loaded:
+           after switching texts (stopPlayback(true) + reloadPosition()) the marquee keeps
+           its hidden off-screen state until the new text is played. */
+        if (this.realText && this.cachedContainerWidth != null && this.cachedContainerWidth > 0) {
+          this.currentPosition = this.cachedContainerWidth;
+          this.setMarqueeDisplayPosition(this.currentPosition);
+        }
         this.elements.speakButton.style.display = '';
         this.elements.textViewButton.style.display = '';
         this.elements.searchButton.style.display = '';
@@ -3900,7 +4153,13 @@
         let palleteChanged = false;
         const currentSettings = this.getCurrentSettingsProfile();
         const backgroundColoring = currentSettings[this.settingsNames.colorTaskBackgroundColoring];
-        const previousRect = this.getScreenRectByWordIndex(this.targetWordIndex);
+        /* The adjust below re-anchors by the saved word when the layout changed. It must
+           only run when the DOM actually rendered the text being played: right after a
+           text switch (or on a fresh load) the DOM still belongs to another text, and
+           comparing its rects would wrongly snap the restored position. */
+        const hadRenderedText = this.realText !== '' && this.realText2List.length > 0;
+        const previousRect = hadRenderedText ? this.getScreenRectByWordIndex(this.targetWordIndex) : null;
+
 
         if (this.textsProfilesSeedsForText[this.currentTextName] != null) {
           this.rnd.init(this.textsProfilesSeedsForText[this.currentTextName][this.currentSettingsProfileName]);
@@ -4207,7 +4466,12 @@
             }
             return {};
           };
-          this.toggleFontFamily();
+          /* Apply font settings without re-anchoring: this DOM is about to be rebuilt from
+             the loaded text, and re-anchoring here would measure the previous text's stale
+             layout and destroy the restored position. */
+          this.toggleFontFamily(true);
+
+          this.restoreFullMarqueeDom();
           this.elements.marqueeDisplay.innerHTML = this.processText(
             textNeedsUpdate ? this.realText1List : this.realText2List,
             this.realText1RefList,
@@ -4219,6 +4483,7 @@
           );
           this.realText2List = this.elements.marqueeDisplay.textContent.split(/\s+/);
           this.wordCount = this.realText2List.length;
+          this.measureWordLayouts();
           if (textNeedsUpdate) {
             this.updateTextStats();
           }
@@ -4240,11 +4505,12 @@
 
         this.adjustSpeed(null);
 
-        if (this.targetWordIndex != null && JSON.stringify(previousRect) !== JSON.stringify(currentRect)) {
+        if (hadRenderedText && this.targetWordIndex != null && JSON.stringify(previousRect) !== JSON.stringify(currentRect)) {
           this.currentPosition = this.getPositionByWordIndex(this.targetWordIndex);
         }
+
         if (this.currentPosition == null || this.currentPosition <= endPos) this.currentPosition = startPos;
-        this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+        this.setMarqueeDisplayPosition(this.currentPosition);
 
         this.textNeedsUpdate = false;
         this.previousSettings = currentSettings;
@@ -4255,7 +4521,8 @@
 
         const animate = () => {
           const newLastUpdateTime = Date.now();
-          const step = speedSmooth ? this.stepSize : Math.max(this.stepSize, (newLastUpdateTime - this.lastUpdateTime) / (this.stepDelay / this.stepSize));
+          const elapsedMs = Math.max(0, newLastUpdateTime - this.lastUpdateTime);
+          const step = speedSmooth ? elapsedMs / (this.smoothModeFrameMs / this.stepSize) : Math.max(this.stepSize, elapsedMs / (this.stepDelay / this.stepSize));
           const newPosition = this.currentPosition - step;
           const actualPixelDelay = Math.floor((this.lastUpdateTime - this.animationStartTime) / Math.max(1e-9, this.previousPosition - newPosition) * 10) / 10;
           const totalSeconds = actualPixelDelay * textWidth / 1000;
@@ -4280,7 +4547,7 @@
               this.amendHistoryItem();
               this.currentPosition = startPos;
               this.previousPosition = this.currentPosition;
-              this.elements.marqueeDisplay.style.left = `${startPos}px`;
+              this.setMarqueeDisplayPosition(startPos);
               this.startProgress = this.getProgressByPosition();
               this.endProgress = this.startProgress;
               this.forceNewHistoryItem = true;
@@ -4293,7 +4560,7 @@
               this.endProgress = this.getProgressByPosition();
               this.amendHistoryItem();
               this.previousPosition = this.currentPosition;
-              this.elements.marqueeDisplay.style.left = `${endPos}px`;
+              this.setMarqueeDisplayPosition(endPos);
               cancelAnimationFrame(this.animationTimer);
               this.animationTimer = null;
               this.forceNewHistoryItem = true;
@@ -4311,7 +4578,7 @@
             }
           } else {
             this.currentPosition = newPosition;
-            this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+            this.setMarqueeDisplayPosition(this.currentPosition);
             if (this.animationTimer != null) this.animationTimer = requestAnimationFrame(animate);
           }
         };
@@ -4319,21 +4586,21 @@
         const animateRsvp = () => {
           const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
           const words = this.realText2List;
-          const spans = Array.from(this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span'));
+          const totalSpans = this.wordSpanElems.length;
 
           this.startSpanIndex = 0;
           const shift = containerWidth * 0.5;
           if (this.currentPosition !== null) {
-            for (let i = 0; i < spans.length; i++) {
-              const currentSpanRect = spans[i].getBoundingClientRect();
+            for (let k = this.wordWindowStart; k < this.wordWindowEnd; k++) {
+              const currentSpanRect = this.wordSpanElems[k].getBoundingClientRect();
               if (shift <= currentSpanRect.x + currentSpanRect.width - containerRect.x) {
-                this.startSpanIndex = i;
+                this.startSpanIndex = k;
                 break;
               }
             }
           }
 
-          if (this.startSpanIndex >= spans.length || spans.length !== words.length) {
+          if (this.startSpanIndex >= words.length || totalSpans !== words.length) {
             cancelAnimationFrame(this.animationTimer);
             this.animationTimer = null;
             return;
@@ -4368,11 +4635,11 @@
               return;
             }
 
-            const spanRect = spans[wordIndex].getBoundingClientRect();
-            const marqueeRect = this.elements.marqueeDisplay.getBoundingClientRect();
-            const spanPos = -(spanRect.left - marqueeRect.left) + Math.max(0, shift - spanRect.width / 2);
+            const wordLeft = this.wordLefts[wordIndex];
+            const wordWidth = this.wordWidths[wordIndex];
+            const spanPos = -wordLeft + Math.max(0, shift - wordWidth / 2);
             this.currentPosition = Math.max(endPos, Math.min(startPos, spanPos));
-            this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+            this.setMarqueeDisplayPosition(this.currentPosition);
 
             const relWordN = wordIndex - this.startSpanIndex + 1;
             const newLastUpdateTime = Date.now();
@@ -4389,7 +4656,7 @@
 
           const completeAnimation = () => {
             this.currentPosition = endPos;
-            this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+            this.setMarqueeDisplayPosition(this.currentPosition);
             this.infoSecondsRemaining = 0;
             this.infoWPM = Math.floor((wordCount - this.startSpanIndex) / ((Date.now() - this.animationStartTime) / 1000) * 60);
             this.infoProgress = this.getProgressByPosition();
@@ -4401,7 +4668,7 @@
               this.amendHistoryItem();
               this.currentPosition = startPos;
               this.previousPosition = this.currentPosition;
-              this.elements.marqueeDisplay.style.left = `${startPos}px`;
+              this.setMarqueeDisplayPosition(startPos);
               this.startProgress = this.getProgressByPosition();
               this.endProgress = this.startProgress;
               this.forceNewHistoryItem = true;
@@ -4414,7 +4681,7 @@
               this.endProgress = this.getProgressByPosition();
               this.amendHistoryItem();
               this.previousPosition = this.currentPosition;
-              this.elements.marqueeDisplay.style.left = `${endPos}px`;
+              this.setMarqueeDisplayPosition(endPos);
               cancelAnimationFrame(this.animationTimer);
               this.animationTimer = null;
               this.forceNewHistoryItem = true;
@@ -5425,18 +5692,20 @@
       },
 
       toggleMarqueeTheme() {
-        if (this.targetWordIndex == null) {
+        if (this.targetWordIndex == null && this.hasCurrentTextDom()) {
           this.targetWordIndex = this.getFirstVisibleWordIndex();
         }
         const newTheme = this.elements.marqueeThemeSelect.value;
         this.marqueeThemes.forEach(theme => this.elements.body.classList.remove(theme));
         this.elements.body.classList.add(newTheme);
+        this.invalidateWordLayout();
         this.updateCachedSizes();
-        if (this.targetWordIndex != null) {
+        if (this.hasCurrentTextDom() && this.targetWordIndex != null) {
           this.currentPosition = this.getPositionByWordIndex(this.targetWordIndex);
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
         }
       },
+
 
       toggleFullSize() {
         const sizes = ['max-size', 'normal-size'];
@@ -5459,15 +5728,17 @@
         if (!this.realText) {
           return;
         }
-        if (this.isTextViewActive) {
+        this.isTextViewActive = !this.isTextViewActive;
+        if (!this.isTextViewActive) {
           if (savePosition) {
+            this.restoreFullMarqueeDom();
             this.targetWordIndex = this.getFirstVerticalVisibleWordIndex() ?? this.targetWordIndex;
           }
           this.elements.marqueeContainer.style.overflow = '';
           this.elements.marqueeContainer.style.minHeight = '';
           this.elements.marqueeDisplay.style.whiteSpace = '';
           this.elements.marqueeDisplay.style.textAlign = '';
-          this.elements.marqueeDisplay.style.left = '';
+          this.elements.marqueeDisplay.style.transform = '';
           this.elements.playPauseButton.style.display = '';
           this.elements.stopButton.style.display = '';
           this.elements.rewindButton.style.display = '';
@@ -5489,9 +5760,10 @@
           this.elements.textViewContainer.removeChild(this.elements.textViewContainer.children[1]);
           this.elements.textViewButton.innerHTML = 'Text view';
           this.elements.marqueeDisplay.style.height = '';
+          this.restoreFullMarqueeDom();
           if (this.targetWordIndex != null) {
             this.currentPosition = this.getPositionByWordIndex(this.targetWordIndex);
-            this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+            this.setMarqueeDisplayPosition(this.currentPosition);
           }
         }
         else {
@@ -5499,7 +5771,8 @@
           this.elements.marqueeContainer.style.minHeight = '75vh';
           this.elements.marqueeDisplay.style.whiteSpace = 'normal';
           this.elements.marqueeDisplay.style.textAlign = 'left';
-          this.elements.marqueeDisplay.style.left = '0px';
+          this.restoreFullMarqueeDom();
+          this.setMarqueeDisplayPosition(0);
           this.elements.playPauseButton.style.display = 'none';
           this.elements.stopButton.style.display = 'none';
           this.elements.rewindButton.style.display = 'none';
@@ -5531,7 +5804,6 @@
             this.getWordItemByWordIndex(this.targetWordIndex)?.scrollIntoView();
           }
         }
-        this.isTextViewActive = !this.isTextViewActive;
       },
 
       toggleAttemptMinTime() {
@@ -5593,16 +5865,16 @@
           this.elements.progressBarContainer.style.direction = '';
           this.elements.controlsContainer.style.direction = '';
           this.elements.marqueeContainer.style.transform = '';
-          this.elements.marqueeDisplay.style.transform = '';
           this.elements.marqueeDisplay.style.direction = 'ltr';
         }
         else if (textDirectionValue === 'rtl') {
           this.elements.progressBarContainer.style.direction = 'rtl';
           this.elements.controlsContainer.style.direction = 'rtl';
           this.elements.marqueeContainer.style.transform = 'scale(-1, 1)';
-          this.elements.marqueeDisplay.style.transform = 'scale(-1, 1)';
           this.elements.marqueeDisplay.style.direction = 'rtl';
         }
+        this.invalidateWordLayout();
+        this.setMarqueeDisplayPosition(!this.isTextViewActive && this.currentPosition != null ? this.currentPosition : 0);
       },
 
       fontInputChanged(selectPriority = false) {
@@ -5636,10 +5908,11 @@
         this.elements.fontFamilyInput.value = this.elements.fontListSelect.value;
       },
 
-      toggleFontFamily() {
-        if (this.targetWordIndex == null) {
+      toggleFontFamily(skipReposition = false) {
+        if (this.targetWordIndex == null && !skipReposition && this.hasCurrentTextDom()) {
           this.targetWordIndex = this.getFirstVisibleWordIndex();
         }
+
         this.elements.fontListSelect.style.display = 'none';
         this.elements.fontFamilyInput.style.display = '';
         let fontFamilyValue = this.elements.fontFamilyInput.value;
@@ -5672,13 +5945,19 @@
           this.elements.marqueeContainer.style.fontWeight = '';
           this.elements.marqueeContainer.style.fontStyle = '';
         }
-        if (this.targetWordIndex != null) {
+        this.invalidateWordLayout();
+        /* Re-anchor by the saved word only when the DOM renders the loaded text: right
+           after a text switch (or during startAnimation's rebuild) the DOM still belongs
+           to the previous text, and word offsets measured from it would corrupt the
+           restored position. */
+        if (!skipReposition && this.hasCurrentTextDom() && this.targetWordIndex != null) {
           this.currentPosition = this.getPositionByWordIndex(this.targetWordIndex);
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
         }
       },
 
       toggleRemoveMarks() {
+
         const removeMarksToggleChecked = this.elements.removeMarksToggle.checked;
         localStorage.setItem(this.settingsNames.removeMarksToggle, removeMarksToggleChecked);
       },
@@ -5808,18 +6087,20 @@
       },
 
       adjustFontSize(value) {
-        if (this.targetWordIndex == null) {
+        if (this.targetWordIndex == null && this.hasCurrentTextDom()) {
           this.targetWordIndex = this.getFirstVisibleWordIndex();
         }
         this.elements.fontSizeSlider.value = value;
         this.elements.fontSizeNumber.value = value;
         this.elements.marqueeDisplay.style.fontSize = `${value}px`;
+        this.invalidateWordLayout();
         this.updateCachedSizes();
-        if (this.targetWordIndex != null) {
+        if (this.hasCurrentTextDom() && this.targetWordIndex != null) {
           this.currentPosition = this.getPositionByWordIndex(this.targetWordIndex);
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
         }
       },
+
 
       adjustRsvpPunctuationDelay(value) {
         this.elements.rsvpPunctuationDelayNumber.value = value;
@@ -5861,28 +6142,35 @@
             const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
             const startPos = containerWidth;
             const endPos = -textWidth;
-            const spans = Array.from(this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span'));
             const shift = containerWidth * 0.5;
+            const totalSpans = this.wordSpanElems.length;
             this.startSpanIndex = 0;
-            for (let i = 0; i < spans.length; i++) {
-              const currentSpanRect = spans[i].getBoundingClientRect();
+            let centerWordFound = false;
+            for (let k = this.wordWindowStart; k < this.wordWindowEnd; k++) {
+              const currentSpanRect = this.wordSpanElems[k].getBoundingClientRect();
               if (shift <= currentSpanRect.x + currentSpanRect.width - containerRect.x) {
-                this.startSpanIndex = i - 1;
+                this.startSpanIndex = k - 1;
+                centerWordFound = true;
                 break;
               }
             }
-            this.startSpanIndex = Math.max(0, this.startSpanIndex);
-            if (0 <= this.startSpanIndex && this.startSpanIndex < spans.length) {
-              const spanRect = spans[this.startSpanIndex].getBoundingClientRect();
-              const marqueeRect = this.elements.marqueeDisplay.getBoundingClientRect();
-              const spanPos = -(spanRect.left - marqueeRect.left) + shift;
+            if (!centerWordFound && this.wordWindowEnd > this.wordWindowStart) {
+              /* Every window word is already left of the center line (the view has scrolled
+                 past them near the text's end): rewind must land on the last word instead of
+                 wrapping to the first one. */
+              this.startSpanIndex = this.wordWindowEnd - 1;
+            }
+            this.startSpanIndex = Math.max(0, Math.min(totalSpans - 1, this.startSpanIndex));
+
+            if (0 <= this.startSpanIndex && this.startSpanIndex < totalSpans) {
+              const spanPos = -this.wordLefts[this.startSpanIndex] + shift;
               this.currentPosition = Math.max(endPos, Math.min(startPos, spanPos));
             }
           }
           else {
-            this.currentPosition = Math.max(-textWidth, Math.min(containerWidth, parseInt(this.elements.marqueeDisplay.style.left) + Math.floor(containerWidth / 4)));
+            this.currentPosition = Math.max(-textWidth, Math.min(containerWidth, this.currentPosition + Math.floor(containerWidth / 4)));
           }
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.savePosition();
           if (wasPlaying) this.startAnimation(true);
         }
@@ -5898,28 +6186,48 @@
             const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
             const startPos = containerWidth;
             const endPos = -textWidth;
-            const spans = Array.from(this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span'));
             const shift = containerWidth * 0.5;
+            const totalSpans = this.wordSpanElems.length;
+            const lefts = this.wordLefts;
+            const isRtl = this.elements.textDirectionSelect.value === 'rtl';
             this.startSpanIndex = 0;
-            for (let i = 0; i < spans.length; i++) {
-              const currentSpanRect = spans[i].getBoundingClientRect();
-              if (shift <= currentSpanRect.x + currentSpanRect.width - containerRect.x) {
-                this.startSpanIndex = i + 1;
-                break;
+            if (!isRtl) {
+              /* The word to advance from is the last one that has reached the center line.
+                 The check reuses the exact positioning coordinates (position + wordLeft, the
+                 same numbers spanPos is built from), so a word placed exactly at the center
+                 by a previous fastForward is always recognized as the current word - DOM rect
+                 measurements are offset by the container border and would miss it, making
+                 fastForward stick to the same word. If no word has reached the center yet
+                 (the text has not started displaying), startSpanIndex stays 0 so the first
+                 word becomes the current one instead of the second. */
+              for (let k = this.wordWindowEnd - 1; k >= this.wordWindowStart; k--) {
+                if (this.currentPosition + lefts[k] <= shift + 0.5) {
+                  this.startSpanIndex = k + 1;
+                  break;
+                }
+              }
+            } else {
+              /* rtl keeps the visual (rect based) scan. */
+              for (let k = this.wordWindowEnd - 1; k >= this.wordWindowStart; k--) {
+                const currentSpanRect = this.wordSpanElems[k].getBoundingClientRect();
+                if (currentSpanRect.x - containerRect.x <= shift) {
+                  this.startSpanIndex = k + 1;
+                  break;
+                }
               }
             }
-            this.startSpanIndex = Math.min(spans.length - 1, this.startSpanIndex);
-            if (0 <= this.startSpanIndex && this.startSpanIndex < spans.length) {
-              const spanRect = spans[this.startSpanIndex].getBoundingClientRect();
-              const marqueeRect = this.elements.marqueeDisplay.getBoundingClientRect();
-              const spanPos = -(spanRect.left - marqueeRect.left) + shift;
+            this.startSpanIndex = Math.max(0, Math.min(totalSpans - 1, this.startSpanIndex));
+
+
+            if (0 <= this.startSpanIndex && this.startSpanIndex < totalSpans) {
+              const spanPos = -this.wordLefts[this.startSpanIndex] + shift;
               this.currentPosition = Math.max(endPos, Math.min(startPos, spanPos));
             }
           }
           else {
-            this.currentPosition = Math.max(-textWidth, Math.min(containerWidth, parseInt(this.elements.marqueeDisplay.style.left) - Math.floor(containerWidth / 4)));
+            this.currentPosition = Math.max(-textWidth, Math.min(containerWidth, this.currentPosition - Math.floor(containerWidth / 4)));
           }
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.savePosition();
           if (wasPlaying) this.startAnimation(true);
         }
@@ -5932,7 +6240,7 @@
           const containerWidth = this.cachedContainerWidth;
           const textWidth = this.cachedTextWidth;
           this.currentPosition = containerWidth;
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.savePosition();
           if (wasPlaying) this.startAnimation(true);
         }
@@ -5945,7 +6253,7 @@
           const containerWidth = this.cachedContainerWidth;
           const textWidth = this.cachedTextWidth;
           this.currentPosition = -textWidth;
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.savePosition();
           if (wasPlaying) this.startAnimation(true);
         }
@@ -6712,13 +7020,16 @@
       },
 
       getCenteredAnswerWordIndex() {
+        this.ensureWordLayout();
         const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
         const centerX = (containerRect.left + containerRect.right) / 2;
-        let wordIndex = 0;
+        const windowStart = Math.min(this.wordWindowStart, this.wordSpanElems.length);
+        let wordIndex = this.realPrefixes ? this.realPrefixes[windowStart] : 0;
         let bestIndex = null;
         let bestDistance = Infinity;
 
-        for (const elem of this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')) {
+        for (let k = this.wordWindowStart; k < this.wordWindowEnd; k++) {
+          const elem = this.wordSpanElems[k];
           if (elem.classList.contains(this.newWordMark)) continue;
 
           const rect = elem.getBoundingClientRect();
@@ -6751,7 +7062,7 @@
           const textWidth = this.cachedTextWidth;
           const endPos = -textWidth;
           this.currentPosition = endPos;
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.infoSecondsRemaining = 0;
           this.infoWPM = '-';
           this.infoProgress = this.getProgressByPosition();
@@ -6770,7 +7081,7 @@
         if (wasPlaying) this.pauseAnimation();
 
         this.updateCachedSizes();
-        const wordWidth = nextWord.getBoundingClientRect().width;
+        const wordWidth = this.getWordWidthByIndex(nextIndex);
         const position = this.getPositionByWordIndex(nextIndex)
           + (this.cachedContainerWidth - wordWidth) / 2;
 
@@ -6778,7 +7089,7 @@
           -this.cachedTextWidth,
           Math.min(this.cachedContainerWidth, position)
         );
-        this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+        this.setMarqueeDisplayPosition(this.currentPosition);
         this.targetWordIndex = nextIndex;
         this.savePosition();
 
@@ -6853,13 +7164,21 @@
 
       getFirstVisibleWordIndex() {
         const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
-        let wordIndex = 0, targetWordIndex = -1;
-        for (const elem of this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')) {
+        const windowStart = Math.min(this.wordWindowStart, this.wordSpanElems.length);
+        let wordIndex = this.realPrefixes ? this.realPrefixes[windowStart] : 0;
+        let targetWordIndex = -1;
+        for (let k = this.wordWindowStart; k < this.wordWindowEnd; k++) {
+          const elem = this.wordSpanElems[k];
           if (elem.classList.contains(this.newWordMark)) {
             continue;
           }
           const rect = elem.getBoundingClientRect();
-          if (0 <= rect.x + rect.width - containerRect.x) {
+          /* The word must actually intersect the container: with the marquee parked
+             off-screen right (start/hidden state) every window word passes the
+             left-edge check, which would wrongly report the window start
+             as the first visible word. */
+          if (0 <= rect.x + rect.width - containerRect.x && rect.x < containerRect.x + containerRect.width) {
+
             targetWordIndex = wordIndex;
             break;
           }
@@ -6886,49 +7205,53 @@
       },
 
       getScreenRectByWordIndex(targetWordIndex) {
-        let wordIndex = 0;
-        for (const elem of this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')) {
-          if (elem.classList.contains(this.newWordMark)) {
-            continue;
-          }
-          if (wordIndex === targetWordIndex) {
-            return elem.getBoundingClientRect();
-          }
-          wordIndex += 1;
+        this.ensureWordLayout();
+        if (targetWordIndex == null || !this.realSpanIndexes || targetWordIndex >= this.realSpanIndexes.length || !this.wordLefts) {
+          return null;
         }
-        return null;
+        const spanIndex = this.realSpanIndexes[targetWordIndex];
+        const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
+        const displayRect = this.elements.marqueeDisplay.getBoundingClientRect();
+        const isRtl = this.elements.textDirectionSelect.value === 'rtl';
+        const position = this.currentPosition != null ? this.currentPosition : 0;
+        const wordLeft = this.wordLefts[spanIndex];
+        const wordWidth = this.wordWidths[spanIndex];
+        const containerBorder = containerRect.width - this.elements.marqueeContainer.clientWidth;
+        /* ltr: word left edge lands at container content x = position + wordLeft.
+           rtl: the double mirror (display + container scale(-1,1)) maps full-flow x to
+           containerWidth - position - textWidth + x. */
+        const left = isRtl
+          ? containerRect.x + containerBorder + this.elements.marqueeContainer.clientWidth - position - this.cachedTextWidth + wordLeft
+          : containerRect.x + containerBorder + position + wordLeft;
+        return {
+          x: left,
+          y: displayRect.y,
+          width: wordWidth,
+          height: displayRect.height,
+          top: displayRect.y,
+          right: left + wordWidth,
+          bottom: displayRect.y + displayRect.height,
+          left: left
+        };
       },
 
       getWordItemByWordIndex(targetWordIndex) {
-        let wordIndex = 0;
-        for (const elem of this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')) {
-          if (elem.classList.contains(this.newWordMark)) {
-            continue;
-          }
-          if (wordIndex === targetWordIndex) {
-            return elem;
-          }
-          wordIndex += 1;
+        this.ensureWordLayout();
+        if (targetWordIndex == null || !this.realSpanIndexes || targetWordIndex >= this.realSpanIndexes.length) {
+          return null;
         }
-        return null;
+        return this.wordSpanElems[this.realSpanIndexes[targetWordIndex]];
       },
 
       getPositionByWordIndex(targetWordIndex) {
         if (targetWordIndex == null) {
           return null;
         }
-        let wordIndex = 0;
-        for (const elem of this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')) {
-          if (elem.classList.contains(this.newWordMark)) {
-            continue;
-          }
-          const position = elem.offsetLeft;
-          if (wordIndex === targetWordIndex) {
-            return -position;
-          }
-          wordIndex += 1;
+        this.ensureWordLayout();
+        if (!this.realSpanIndexes || targetWordIndex >= this.realSpanIndexes.length || !this.wordLefts) {
+          return null;
         }
-        return null;
+        return -this.wordLefts[this.realSpanIndexes[targetWordIndex]];
       },
 
       savePosition() {
@@ -6956,7 +7279,7 @@
             this.elements.playPauseButton.innerHTML = 'Pause';
             this.elements.playPauseButton.classList.add('pause');
           }
-          const wIndex = this.getFirstVisibleWordIndex();
+          const wIndex = this.realText && this.realText2List.length > 0 ? this.getFirstVisibleWordIndex() : null;
           this.targetWordIndex = wIndex != null ? wIndex : this.targetWordIndex;
           this.textsLastPositions[currentTextName] = {
             position: lastPosition,
@@ -7107,7 +7430,7 @@
 
           const progress = (this.elements.progressBarContainer.style.direction === 'rtl' ? rect.width - clickX : clickX) / rect.width;
           this.currentPosition = this.getPositionByProgress(progress * 100);
-          this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+          this.setMarqueeDisplayPosition(this.currentPosition);
           this.savePosition();
 
           if (wasPlaying) this.startAnimation(true);
@@ -8331,18 +8654,25 @@
         const containerRect = this.elements.marqueeContainer.getBoundingClientRect();
 
         this.startSpanIndex = 0;
-        const spans = Array.from(this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')).filter(x => !x.classList.contains(this.newWordMark));
+        this.ensureWordLayout();
+        const realTotal = this.realWordCount;
         if (this.currentPosition !== null) {
-          for (let i = 0; i < spans.length; i++) {
-            const currentSpanRect = spans[i].getBoundingClientRect();
+          const scanStart = Math.min(this.wordWindowStart, this.wordSpanElems.length);
+          let realCounter = this.realPrefixes ? this.realPrefixes[scanStart] : 0;
+          for (let k = this.wordWindowStart; k < this.wordWindowEnd; k++) {
+            if (this.spanRealIndexes[k] < 0) {
+              continue;
+            }
+            const currentSpanRect = this.wordSpanElems[k].getBoundingClientRect();
             if (shift <= currentSpanRect.x + currentSpanRect.width - containerRect.x) {
-              this.startSpanIndex = i;
+              this.startSpanIndex = realCounter;
               break;
             }
+            realCounter++;
           }
         }
 
-        if (spans.length <= this.startSpanIndex || spans.length !== words.length) {
+        if (realTotal <= this.startSpanIndex || realTotal !== words.length) {
           return;
         }
         const wordsFromIndex = words.slice(this.startSpanIndex);
@@ -8366,11 +8696,10 @@
             return indexes;
         }, []);
 
-        const spanPositions = spans.slice(this.startSpanIndex).map(span => {
-          const spanRect = span.getBoundingClientRect();
-          const marqueeRect = this.elements.marqueeDisplay.getBoundingClientRect();
-          return -(spanRect.left - marqueeRect.left);
-        });
+        const spanPositions = [];
+        for (let t = this.startSpanIndex; t < realTotal; t++) {
+          spanPositions.push(-this.wordLefts[this.realSpanIndexes[t]]);
+        }
 
         const mark = document.createElement('div');
         mark.className = `speak-mark`;
@@ -8389,7 +8718,7 @@
           const endPos = -textWidth;
 
           currentReader.currentPosition = Math.max(endPos, Math.min(startPos, spanPositions[spanIndex] + shift));
-          currentReader.elements.marqueeDisplay.style.left = `${currentReader.currentPosition}px`;
+          currentReader.setMarqueeDisplayPosition(currentReader.currentPosition);
 
           const relWordN = wordIndex + 1;
           const newLastUpdateTime = Date.now();
@@ -8412,7 +8741,7 @@
           const isSpeaking = this.isSpeaking;
           if (isSpeaking) {
             currentReader.currentPosition = -textWidth;
-            currentReader.elements.marqueeDisplay.style.left = `${currentReader.currentPosition}px`;
+            currentReader.setMarqueeDisplayPosition(currentReader.currentPosition);
             currentReader.infoSecondsRemaining = 0;
             currentReader.infoWPM = Math.floor(wordCount / ((Date.now() - currentReader.animationStartTime) / 1000) * 60);
             currentReader.infoProgress = currentReader.getProgressByPosition();
@@ -8587,14 +8916,15 @@
         const endPos = containerWidth - textWidth;
         const caseInsensitive = this.searchQuery === this.searchQuery.toLowerCase();
 
-        const spans = Array.from(this.elements.marqueeDisplay.querySelectorAll('.marquee-word-span')).filter(x => !x.classList.contains(this.newWordMark));
+        this.ensureWordLayout();
+        const realTotal = this.realSpanIndexes ? this.realSpanIndexes.length : 0;
         const queryWords = this.searchQuery.split(/\s+/).filter(word => word);
-        for (let i = 0; i <= spans.length - queryWords.length; i++) {
+        for (let i = 0; i <= realTotal - queryWords.length; i++) {
           const matchSpans = [];
           let isMatch = true;
           let matchText = '';
           for (let j = 0; j < queryWords.length; j++) {
-            const span = spans[i + j];
+            const span = this.wordSpanElems[this.realSpanIndexes[i + j]];
             const spanText = caseInsensitive ? span.textContent.toLowerCase() : span.textContent;
             matchText += (j > 0 ? ' ' : '') + spanText;
             if (!spanText.includes(queryWords[j])) {
@@ -8604,9 +8934,7 @@
             matchSpans.push(span);
           }
           if (isMatch && matchText.includes(this.searchQuery)) {
-            const firstSpanRect = matchSpans[0].getBoundingClientRect();
-            const marqueeRect = this.elements.marqueeDisplay.getBoundingClientRect();
-            const position = -(firstSpanRect.left - marqueeRect.left);
+            const position = -this.wordLefts[this.realSpanIndexes[i]];
             this.searchMatches.push({ spanElements: matchSpans, position });
           }
         }
@@ -8626,7 +8954,7 @@
 
         this.currentPosition = match.position;
 
-        this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+        this.setMarqueeDisplayPosition(this.currentPosition);
         this.savePosition();
       },
 
@@ -8765,7 +9093,7 @@
 
       goToBookmark(progress, wordIndex) {
         this.currentPosition = this.getPositionByWordIndex(wordIndex) || this.getPositionByProgress(progress);
-        this.elements.marqueeDisplay.style.left = `${this.currentPosition}px`;
+        this.setMarqueeDisplayPosition(this.currentPosition);
         this.savePosition();
       },
 
