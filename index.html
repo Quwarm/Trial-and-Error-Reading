@@ -2200,7 +2200,7 @@
             </label>
             <label>
               <input type="checkbox" id="word-novelty-toggle">
-              <span>Track completed words for 7 days</span>
+              <span>Track completed words for 7 days [Answer box]</span>
             </label>
           </div>
           <div>
@@ -6942,6 +6942,10 @@
         return text.normalize('NFC').toLowerCase().replace(/[‘’]/gu, "'").match(/\p{L}[\p{L}\p{M}]*(?:['\p{Pd}]\p{L}[\p{L}\p{M}]*)*/gu) || [];
       },
 
+      uniqueWords(text) {
+        return new Set(this.noveltyWords(text));
+      },
+
       recentWordDays(completed = '') {
         const key = this.settingsNames.wordNoveltyDays;
         const days = JSON.parse(localStorage.getItem(key) || '{}');
@@ -6991,7 +6995,7 @@
           try {
             const days = this.recentWordDays();
             const known = new Set(Object.values(days).flat());
-            const words = new Set(this.noveltyWords(this.elements.textInput.value));
+            const words = this.uniqueWords(this.elements.textInput.value);
             let fresh = 0;
             for (const word of words) {
               if (!known.has(word)) fresh++;
@@ -9235,13 +9239,10 @@
         const totalWordLength = words.reduce((sum, w) => sum + w.length, 0);
         const avgWordLength = (wordCount ? (totalWordLength / wordCount) : 0).toFixed(1);
 
+        /* Number of unique words */
+        const uniqueWordCount = this.uniqueWords(this.realText2List.join(' ')).size;
+
         /* Average word frequency */
-        const wordFreqMap = new Map();
-        words.forEach(word => {
-          const key = word.toLowerCase();
-          wordFreqMap.set(key, (wordFreqMap.get(key) || 0) + 1);
-        });
-        const uniqueWordCount = wordFreqMap.size;
         const avgWordFrequency = (uniqueWordCount ? (wordCount / uniqueWordCount) : 0).toFixed(1);
 
         /* Unique words (number/percent) */
